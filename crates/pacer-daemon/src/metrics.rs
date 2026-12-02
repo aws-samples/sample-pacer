@@ -533,6 +533,11 @@ pub struct AuthzMetrics {
     /// verbatim and never cached. A rising rate here is cache coverage being
     /// lost to a client's own range-signing choice, not a fault.
     pub signed_range_bypass: IntCounter,
+    /// Requests refused with a 400 before anything was forwarded, because their
+    /// request-target and `Host` header named different hosts, or a host outside
+    /// `auth.requester.s3Domains` (ADR-0050). Nonzero means a client is misconfigured —
+    /// or something is probing the proxy.
+    pub upstream_refused: IntCounter,
     /// Chunks a non-home read from S3 under the caller's signature and pushed
     /// to their home as populate-only windows, by outcome
     /// (`committed`/`refused`/`failed`). `committed` is a home that became a
@@ -1499,6 +1504,11 @@ fn register_authz_metrics(registry: &Registry) -> anyhow::Result<AuthzMetrics> {
             registry,
             "pacer_authz_signed_range_bypass_total",
             "GETs whose caller signed their own Range and so were forwarded verbatim, uncached (ADR-0041)",
+        )?,
+        upstream_refused: counter(
+            registry,
+            "pacer_authz_upstream_refused_total",
+            "requester-mode requests refused unforwarded: target/Host mismatch or a host outside s3Domains (ADR-0050)",
         )?,
         populate_windows: int_counter_vec(
             registry,

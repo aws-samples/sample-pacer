@@ -23,7 +23,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use pacer_cache::chunk::ChunkConfig;
 use pacer_cache::tier::ChunkTier;
-use pacer_daemon::authz::{Forwarder, RequesterFront};
+use pacer_daemon::authz::{Forwarder, RequesterFront, S3Domains};
 use pacer_daemon::listen::ListenLimits;
 use pacer_daemon::metrics::Metrics;
 use pacer_daemon::proxy::{PacerProxy, RequesterS3};
@@ -265,9 +265,9 @@ async fn requester_front(
         ChunkConfig::new(CHUNK_SIZE),
         4,
     );
-    let forwarder = Arc::new(Forwarder::new());
+    let forwarder = Arc::new(Forwarder::plaintext_for_tests());
     let domains = Arc::new(
-        s3s::host::MultiDomain::new([upstream.to_string()])
+        S3Domains::new([upstream.to_string()])
             .expect("the fake upstream's own address is a valid domain"),
     );
     let mut b =
@@ -677,4 +677,61 @@ async fn the_warm_command_warms_through_the_tls_listener_as_a_proxy() {
         1,
         "the probe, and nothing else: the warm left every chunk cached"
     );
+}
+
+/// Send `{method} http://{target}{path}` with `Host: {host}` to `daemon` and return the
+/// status — for requests whose request-target and `Host` disagree.
+async fn send_aimed(
+    daemon: SocketAddr,
+    method: &str,
+    target: SocketAddr,
+    host: SocketAddr,
+) -> (u16, Vec<u8>) {
+    let mut client = TcpStream::connect(daemon)
+        .await
+        .expect("connect to the daemon");
+    let request = format!(
+        "{method} http://{target}{OBJECT_PATH} HTTP/1.1\r\n\
+         Host: {host}\r\n\
+         Authorization: {auth}\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\
+         \r\n",
+        auth = authorization("host;x-amz-date"),
+    );
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write request");
+    read_response(&mut client).await
+}
+
+/// ADR-0050: bucket and key come from `Host`, so a request-target naming any other
+/// server is refused before anything is dialed — neither the probe, a chunk read nor a
+/// raw forward reaches it, and the configured host is not asked either.
+#[tokio::test]
+async fn a_request_aimed_past_its_signed_host_is_refused_and_dials_nothing() {
+    let (configured, _configured_shutdown, configured_hits) = spawn_fake_s3().await;
+    let (elsewhere, _elsewhere_shutdown, elsewhere_hits) = spawn_fake_s3().await;
+    let (daemon, _daemon_shutdown) = spawn_requester_daemon(configured).await;
+    for method in ["GET", "PUT", "POST", "DELETE"] {
+        let (status, body) = send_aimed(daemon, method, elsewhere, configured).await;
+        assert_eq!(status, 400, "{method}: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(elsewhere_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(configured_hits.load(Ordering::SeqCst), 0);
+}
+
+/// ADR-0050: a request whose target and `Host` agree on a host outside `s3Domains` is
+/// refused too — `s3s` alone would take that host for a bucket name and let it through.
+#[tokio::test]
+async fn a_host_outside_s3_domains_is_refused_and_dials_nothing() {
+    let (configured, _configured_shutdown, _) = spawn_fake_s3().await;
+    let (elsewhere, _elsewhere_shutdown, elsewhere_hits) = spawn_fake_s3().await;
+    let (daemon, _daemon_shutdown) = spawn_requester_daemon(configured).await;
+    for method in ["GET", "PUT"] {
+        let (status, body) = send_aimed(daemon, method, elsewhere, elsewhere).await;
+        assert_eq!(status, 400, "{method}: {}", String::from_utf8_lossy(&body));
+    }
+    assert_eq!(elsewhere_hits.load(Ordering::SeqCst), 0);
 }

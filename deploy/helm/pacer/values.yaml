@@ -257,8 +257,9 @@ auth:
   requester:
     # Base domains the daemon parses virtual-hosted requests against, e.g.
     # s3.us-east-2.amazonaws.com and, on express, s3express-use2-az1.us-east-2.amazonaws.com.
-    # Required in requester mode, and deliberately not derived: a wrong list yields a
-    # plausible bucket name and a 404 from S3, not an error.
+    # Required in requester mode, and deliberately not derived. Also the only hosts the
+    # daemon forwards to: any other host is refused with a 400 (ADR-0050), so list every
+    # endpoint clients use through the proxy.
     s3Domains: []
     # A second listener speaking TLS to the daemon's OWN certificate — the recommended
     # client shape (botocore proxy_use_forwarding_for_https); S3's certificate is never

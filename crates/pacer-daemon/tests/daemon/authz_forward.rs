@@ -15,7 +15,7 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use pacer_daemon::authz::{Forwarder, RequesterFront};
+use pacer_daemon::authz::{Forwarder, RequesterFront, S3Domains};
 use pacer_daemon::listen::ListenLimits;
 use pacer_daemon::metrics::Metrics;
 use pacer_daemon::shutdown::Shutdown;
@@ -61,7 +61,7 @@ async fn echo(req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallibl
 
 /// Start `RequesterFront` on its own loopback port, the same
 /// [`pacer_daemon::listen::serve_s3_on`] `main` calls in `requester` mode.
-async fn spawn_requester_front() -> (SocketAddr, Shutdown) {
+async fn spawn_requester_front(domain: &str) -> (SocketAddr, Shutdown) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback");
@@ -74,9 +74,8 @@ async fn spawn_requester_front() -> (SocketAddr, Shutdown) {
     let inner = hyper::service::service_fn(|_: Request<Incoming>| async {
         Ok::<_, Infallible>(unreachable_inner_response())
     });
-    let domains =
-        Arc::new(s3s::host::MultiDomain::new(["example.com"]).expect("a valid domain list"));
-    let forwarder = Arc::new(Forwarder::new());
+    let domains = Arc::new(S3Domains::new([domain]).expect("a valid domain list"));
+    let forwarder = Arc::new(Forwarder::plaintext_for_tests());
     tokio::spawn(pacer_daemon::listen::serve_s3_on(
         listener,
         RequesterFront::new(inner, domains, forwarder, metrics),
@@ -135,7 +134,7 @@ async fn read_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> (u16,
 #[tokio::test]
 async fn forward_copies_headers_and_body_but_not_hop_by_hop() {
     let (upstream, _upstream_shutdown) = spawn_echo_upstream().await;
-    let (front, _front_shutdown) = spawn_requester_front().await;
+    let (front, _front_shutdown) = spawn_requester_front(&upstream.to_string()).await;
 
     let mut client = TcpStream::connect(front)
         .await
@@ -181,7 +180,7 @@ async fn forward_copies_headers_and_body_but_not_hop_by_hop() {
 /// so `CONNECT` is refused rather than served.
 #[tokio::test]
 async fn connect_is_refused() {
-    let (front, _front_shutdown) = spawn_requester_front().await;
+    let (front, _front_shutdown) = spawn_requester_front("example.com").await;
     let mut client = TcpStream::connect(front)
         .await
         .expect("connect to the front door");
@@ -199,7 +198,7 @@ async fn connect_is_refused() {
 /// to forward it to.
 #[tokio::test]
 async fn a_relative_request_target_is_a_bad_request() {
-    let (front, _front_shutdown) = spawn_requester_front().await;
+    let (front, _front_shutdown) = spawn_requester_front("example.com").await;
     let mut client = TcpStream::connect(front)
         .await
         .expect("connect to the front door");
@@ -214,7 +213,9 @@ async fn a_relative_request_target_is_a_bad_request() {
 /// A requester front on a TLS listener to a throwaway self-signed certificate for
 /// `localhost` (ADR-0041 § 9), plus the certificate a client must trust and the
 /// listener's registry. The key exists only in a temp dir for the test's lifetime.
-async fn spawn_requester_front_tls() -> (
+async fn spawn_requester_front_tls(
+    domain: &str,
+) -> (
     SocketAddr,
     Shutdown,
     rustls::pki_types::CertificateDer<'static>,
@@ -244,12 +245,16 @@ async fn spawn_requester_front_tls() -> (
     let inner = hyper::service::service_fn(|_: Request<Incoming>| async {
         Ok::<_, Infallible>(unreachable_inner_response())
     });
-    let domains =
-        Arc::new(s3s::host::MultiDomain::new(["example.com"]).expect("a valid domain list"));
+    let domains = Arc::new(S3Domains::new([domain]).expect("a valid domain list"));
     tokio::spawn(pacer_daemon::listen::serve_s3_tls_on(
         listener,
         acceptor,
-        RequesterFront::new(inner, domains, Arc::new(Forwarder::new()), metrics.clone()),
+        RequesterFront::new(
+            inner,
+            domains,
+            Arc::new(Forwarder::plaintext_for_tests()),
+            metrics.clone(),
+        ),
         ListenLimits::default(),
         metrics.clone(),
         shutdown.signal(),
@@ -263,7 +268,8 @@ async fn spawn_requester_front_tls() -> (
 #[tokio::test]
 async fn the_tls_listener_forwards_an_absolute_form_request() {
     let (upstream, _upstream_shutdown) = spawn_echo_upstream().await;
-    let (front, _front_shutdown, cert, _metrics, _dir) = spawn_requester_front_tls().await;
+    let (front, _front_shutdown, cert, _metrics, _dir) =
+        spawn_requester_front_tls(&upstream.to_string()).await;
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).expect("trust the minted certificate");
@@ -309,7 +315,8 @@ async fn the_tls_listener_forwards_an_absolute_form_request() {
 /// and its connection slot comes back, or a port scanner could exhaust the cap.
 #[tokio::test]
 async fn plaintext_on_the_tls_listener_is_closed_and_frees_its_slot() {
-    let (front, _front_shutdown, _cert, metrics, _dir) = spawn_requester_front_tls().await;
+    let (front, _front_shutdown, _cert, metrics, _dir) =
+        spawn_requester_front_tls("example.com").await;
     let mut tcp = TcpStream::connect(front)
         .await
         .expect("connect to the front door");

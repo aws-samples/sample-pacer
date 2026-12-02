@@ -16,16 +16,23 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http::{request, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use http::uri::{Authority, Scheme};
+use http::{request, HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use s3s::host::{MultiDomain, S3Host};
+use s3s::host::{DomainError, MultiDomain, S3Host};
 use tracing::warn;
 
 use crate::metrics::Metrics;
+
+/// The port an `http://` request-target implies when it names none (RFC 9110 § 4.2.1).
+const HTTP_DEFAULT_PORT: u16 = 80;
+
+/// The port an `https://` request-target implies when it names none (RFC 9110 § 4.2.2).
+const HTTPS_DEFAULT_PORT: u16 = 443;
 
 /// Headers that describe the hop, not the request, and must never cross a
 /// proxy verbatim (RFC 7230 § 6.1; the last two are proxy-specific and would
@@ -257,6 +264,142 @@ fn is_object_get_shape(req: &Request<Incoming>, domains: &MultiDomain) -> bool {
         && !headers.contains_key("x-amz-server-side-encryption-customer-algorithm")
 }
 
+/// The S3 base domains `auth.mode: requester` serves (`auth.requester.s3Domains`,
+/// ADR-0050): the only hosts a request may address, and so the only hosts this daemon
+/// ever dials on a caller's behalf.
+///
+/// Holds the list itself next to the `s3s` parser built from it, because the parser
+/// alone cannot answer "is this one of ours": `MultiDomain::parse_host_header` accepts
+/// any well-formed host outside the list as a bucket name (S3's CNAME addressing).
+pub struct S3Domains {
+    bases: Vec<String>,
+    parser: MultiDomain,
+}
+
+impl S3Domains {
+    /// Build from the configured base domains, each a host with an optional `:port`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `MultiDomain::new` refuses: an invalid domain, two that overlap, or none.
+    pub fn new<I>(bases: I) -> Result<Self, DomainError>
+    where
+        I: IntoIterator,
+        I::Item: AsRef<str>,
+    {
+        let bases: Vec<String> = bases
+            .into_iter()
+            .map(|b| b.as_ref().to_ascii_lowercase())
+            .collect();
+        let parser = MultiDomain::new(&bases)?;
+        Ok(Self { bases, parser })
+    }
+
+    /// The `s3s` parser over the same list, for bucket/key extraction.
+    pub(crate) fn parser(&self) -> &MultiDomain {
+        &self.parser
+    }
+
+    /// Whether `host` (lowercase, with any non-default port) is a base domain or a
+    /// virtual-hosted bucket under one.
+    fn admits(&self, host: &str) -> bool {
+        self.bases.iter().any(|base| {
+            host == base
+                || host
+                    .strip_suffix(base.as_str())
+                    .and_then(|bucket| bucket.strip_suffix('.'))
+                    .is_some_and(|bucket| !bucket.is_empty())
+        })
+    }
+}
+
+/// Why [`RequesterFront`] refused to forward a request at all (ADR-0050). Each is a 400
+/// and nothing leaves this daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamRefusal {
+    /// No `Host` header, or one that is not a valid `host[:port]`.
+    BadHost,
+    /// The request-target's authority carries userinfo, which S3 never uses.
+    UserInfo,
+    /// The request-target names a different host or port than the signed `Host`.
+    AuthorityMismatch,
+    /// The host is not one of `s3Domains` or a bucket under one.
+    NotConfigured,
+}
+
+impl UpstreamRefusal {
+    fn message(self) -> &'static str {
+        match self {
+            Self::BadHost => "PACER requester mode needs a valid Host header\n",
+            Self::UserInfo => "PACER requester mode refuses a request-target with userinfo\n",
+            Self::AuthorityMismatch => {
+                "PACER requester mode needs the request-target's host and port to match the \
+                 Host header\n"
+            }
+            Self::NotConfigured => {
+                "PACER requester mode forwards only to the S3 domains it is configured for \
+                 (auth.requester.s3Domains)\n"
+            }
+        }
+    }
+}
+
+/// `authority` as `host[:port]`, lowercase, with the port dropped when it is the default
+/// for `scheme` — the one spelling both sides of [`upstream_host`]'s comparison use.
+fn canonical_host(authority: &Authority, scheme: &Scheme) -> String {
+    let host = authority.host().to_ascii_lowercase();
+    let default = if *scheme == Scheme::HTTPS {
+        HTTPS_DEFAULT_PORT
+    } else {
+        HTTP_DEFAULT_PORT
+    };
+    match authority.port_u16() {
+        Some(port) if port != default => format!("{host}:{port}"),
+        _ => host,
+    }
+}
+
+/// The host a request may be forwarded to (ADR-0050): its request-target's authority,
+/// which must name exactly the host and port of its `Host` header — the one SigV4 signs,
+/// and the one bucket and key are parsed from — and be one of `domains`.
+fn upstream_host<B>(req: &Request<B>, domains: &S3Domains) -> Result<String, UpstreamRefusal> {
+    let scheme = req.uri().scheme().unwrap_or(&Scheme::HTTP);
+    let target = req
+        .uri()
+        .authority()
+        .ok_or(UpstreamRefusal::AuthorityMismatch)?;
+    let signed: Authority = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .ok_or(UpstreamRefusal::BadHost)?;
+    if target.as_str().contains('@') || signed.as_str().contains('@') {
+        return Err(UpstreamRefusal::UserInfo);
+    }
+    let host = canonical_host(target, scheme);
+    if host != canonical_host(&signed, scheme) {
+        return Err(UpstreamRefusal::AuthorityMismatch);
+    }
+    if !domains.admits(&host) {
+        return Err(UpstreamRefusal::NotConfigured);
+    }
+    Ok(host)
+}
+
+/// `uri` re-pointed at `scheme://host`, path and query kept. SigV4 signs the `Host`
+/// header, the path and the query, never the scheme, so the caller's signature still
+/// covers the result.
+fn upstream_uri(uri: &Uri, scheme: Scheme, host: &str) -> Result<Uri, UpstreamRefusal> {
+    let path_and_query = uri.path_and_query().map_or("/", |pq| pq.as_str());
+    Uri::builder()
+        .scheme(scheme)
+        .authority(host)
+        .path_and_query(path_and_query)
+        .build()
+        .map_err(|_| UpstreamRefusal::BadHost)
+}
+
 /// `auth.mode: requester`'s whole request classification, as a
 /// `hyper::service::Service` — see [`crate::listen::serve_s3_on`], which
 /// serves this in `requester` mode and `s3s::service::S3Service` directly in
@@ -272,7 +415,7 @@ fn is_object_get_shape(req: &Request<Incoming>, domains: &MultiDomain) -> bool {
 #[derive(Clone)]
 pub struct RequesterFront<S> {
     inner: S,
-    domains: Arc<MultiDomain>,
+    domains: Arc<S3Domains>,
     forwarder: Arc<Forwarder>,
     metrics: Metrics,
     /// Tees writes into the cache (planning/30); `None` forwards them untouched.
@@ -292,7 +435,7 @@ impl<S> RequesterFront<S> {
     /// client for the probe and chunk fills.
     pub fn new(
         inner: S,
-        domains: Arc<MultiDomain>,
+        domains: Arc<S3Domains>,
         forwarder: Arc<Forwarder>,
         metrics: Metrics,
     ) -> Self {
@@ -355,7 +498,14 @@ where
                  setting here, not its endpoint_url",
             );
         }
-        if is_object_get_shape(&req, &self.domains) {
+        let req = match self.pin_upstream(req) {
+            Ok(req) => req,
+            Err(refusal) => {
+                self.metrics.authz.upstream_refused.inc();
+                return bad_request(refusal.message());
+            }
+        };
+        if is_object_get_shape(&req, self.domains.parser()) {
             if signed_range(req.headers()) {
                 self.metrics.authz.signed_range_bypass.inc();
             } else {
@@ -363,7 +513,7 @@ where
             }
         }
         if let Some(tee) = &self.tee {
-            if let Some(op) = crate::requester_write::WriteOp::of(&req, &self.domains) {
+            if let Some(op) = crate::requester_write::WriteOp::of(&req, self.domains.parser()) {
                 return crate::requester_write::forward(&self.forwarder, tee, req, op).await;
             }
         }
@@ -374,6 +524,17 @@ where
                 bad_gateway()
             }
         }
+    }
+
+    /// ADR-0050: check that `req` addresses a configured S3 host, the same one in its
+    /// request-target and its `Host` header, and re-point its URI at that host over the
+    /// forwarder's scheme — before any path below reads, holds or forwards it. Every
+    /// outbound request (raw forward, write tee, probe, chunk read) is built from this URI.
+    fn pin_upstream(&self, req: Request<Incoming>) -> Result<Request<Incoming>, UpstreamRefusal> {
+        let host = upstream_host(&req, &self.domains)?;
+        let (mut parts, body) = req.into_parts();
+        parts.uri = upstream_uri(&parts.uri, self.forwarder.upstream_scheme.clone(), &host)?;
+        Ok(Request::from_parts(parts, body))
     }
 
     /// ADR-0041 § 2.3: lift `Authorization` off the request so `s3s` parses
@@ -431,23 +592,42 @@ pub struct Forwarder {
     client: Client<HttpsConnector, OutBody>,
     /// Probe / chunk-range re-emission: always a bodyless GET.
     held_client: Client<HttpsConnector, Empty<Bytes>>,
+    /// The scheme every outbound request uses, whatever the client sent (ADR-0050).
+    upstream_scheme: Scheme,
 }
 
 impl Forwarder {
-    /// Native roots, because every target this daemon ships for (EKS nodes)
-    /// already trusts the standard CA bundle — there is no daemon-specific
-    /// store to provision, and S3's certificate is never impersonated (the
-    /// caller signed for the real host; this client dials it as itself).
+    /// HTTPS only, to native roots, because every target this daemon ships for
+    /// (EKS nodes) already trusts the standard CA bundle — there is no
+    /// daemon-specific store to provision, and S3's certificate is never
+    /// impersonated (the caller signed for the real host; this client dials it as
+    /// itself). A client's `http://` request-target is still accepted from the pod;
+    /// only the daemon's own hop to S3 is pinned to TLS (ADR-0050).
     #[must_use]
     pub fn new() -> Self {
+        Self::with_scheme(Scheme::HTTPS)
+    }
+
+    /// A forwarder that dials its upstream over plain HTTP. For in-process tests
+    /// whose fake S3 has no certificate a native root store would trust; never
+    /// reachable from configuration.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn plaintext_for_tests() -> Self {
+        Self::with_scheme(Scheme::HTTP)
+    }
+
+    fn with_scheme(upstream_scheme: Scheme) -> Self {
+        let plaintext = upstream_scheme == Scheme::HTTP;
         Self {
-            client: Client::builder(TokioExecutor::new()).build(https_connector()),
-            held_client: Client::builder(TokioExecutor::new()).build(https_connector()),
+            client: Client::builder(TokioExecutor::new()).build(https_connector(plaintext)),
+            held_client: Client::builder(TokioExecutor::new()).build(https_connector(plaintext)),
+            upstream_scheme,
         }
     }
 
-    /// Reissue `req` to the host named in its own (absolute-form) URI,
-    /// verbatim except the hop-by-hop headers. The caller signed for this
+    /// Reissue `req` to the host named in its URI — already pinned to a configured
+    /// S3 host by [`RequesterFront`] (ADR-0050) — verbatim except the hop-by-hop headers. The caller signed for this
     /// exact method, URI and header set — that signature is what authorizes
     /// the request at S3, so nothing here may rewrite any of them.
     ///
@@ -642,17 +822,139 @@ pub fn tls_acceptor(
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(server)))
 }
 
-fn https_connector() -> HttpsConnector {
-    hyper_rustls::HttpsConnectorBuilder::new()
+/// The forwarder's connector: HTTPS only unless `plaintext` (tests, see
+/// [`Forwarder::plaintext_for_tests`]), so a URI that somehow kept an `http`
+/// scheme fails to connect rather than leaving in the clear.
+fn https_connector(plaintext: bool) -> HttpsConnector {
+    let builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_provider_and_native_roots(crypto_provider())
-        .expect("platform TLS roots must be available")
-        .https_or_http()
-        .enable_http1()
-        .build()
+        .expect("platform TLS roots must be available");
+    let builder = if plaintext {
+        builder.https_or_http()
+    } else {
+        builder.https_only()
+    };
+    builder.enable_http1().build()
 }
 
 pub(crate) fn is_hop_by_hop(name: &str) -> bool {
     HOP_BY_HOP_HEADERS
         .iter()
         .any(|h| h.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const REGIONAL: &str = "s3.us-east-2.amazonaws.com";
+    const ZONAL: &str = "s3express-use2-az1.us-east-2.amazonaws.com";
+
+    fn domains() -> S3Domains {
+        S3Domains::new([REGIONAL, ZONAL]).expect("a valid domain list")
+    }
+
+    fn request(target: &str, host: Option<&str>) -> Request<()> {
+        let mut b = Request::builder().method(Method::GET).uri(target);
+        if let Some(host) = host {
+            b = b.header(http::header::HOST, host);
+        }
+        b.body(()).expect("a well-formed request")
+    }
+
+    fn check(target: &str, host: Option<&str>) -> Result<String, UpstreamRefusal> {
+        upstream_host(&request(target, host), &domains())
+    }
+
+    #[test]
+    fn a_path_style_request_to_a_configured_domain_is_admitted() {
+        assert_eq!(
+            check(&format!("http://{REGIONAL}/bucket/key"), Some(REGIONAL)),
+            Ok(REGIONAL.to_owned())
+        );
+    }
+
+    #[test]
+    fn a_virtual_hosted_bucket_under_a_configured_domain_is_admitted() {
+        let host = format!("bucket--use2-az1--x-s3.{ZONAL}");
+        assert_eq!(
+            check(&format!("https://{host}/key"), Some(&host)),
+            Ok(host.clone())
+        );
+    }
+
+    #[test]
+    fn default_ports_and_case_do_not_count_as_a_mismatch() {
+        let target = format!("http://Bucket.{REGIONAL}:80/key");
+        let host = format!("bucket.{}", REGIONAL.to_ascii_uppercase());
+        assert_eq!(
+            check(&target, Some(&host)),
+            Ok(format!("bucket.{REGIONAL}"))
+        );
+    }
+
+    #[test]
+    fn a_target_naming_another_host_than_host_is_refused() {
+        let host = format!("bucket.{REGIONAL}");
+        assert_eq!(
+            check("http://elsewhere.example/key", Some(&host)),
+            Err(UpstreamRefusal::AuthorityMismatch)
+        );
+    }
+
+    #[test]
+    fn a_target_naming_another_port_than_host_is_refused() {
+        let host = format!("bucket.{REGIONAL}");
+        assert_eq!(
+            check(&format!("http://{host}:8080/key"), Some(&host)),
+            Err(UpstreamRefusal::AuthorityMismatch)
+        );
+    }
+
+    /// `MultiDomain` alone would parse this as bucket `elsewhere.example`.
+    #[test]
+    fn a_matching_host_outside_s3_domains_is_refused() {
+        assert_eq!(
+            check("http://elsewhere.example/key", Some("elsewhere.example")),
+            Err(UpstreamRefusal::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn a_suffix_that_is_not_a_subdomain_is_refused() {
+        let host = format!("evil{REGIONAL}");
+        assert_eq!(
+            check(&format!("http://{host}/key"), Some(&host)),
+            Err(UpstreamRefusal::NotConfigured)
+        );
+    }
+
+    #[test]
+    fn userinfo_in_the_target_is_refused() {
+        let host = format!("bucket.{REGIONAL}");
+        assert_eq!(
+            check(&format!("http://user@{host}/key"), Some(&host)),
+            Err(UpstreamRefusal::UserInfo)
+        );
+    }
+
+    #[test]
+    fn a_missing_host_header_is_refused() {
+        assert_eq!(
+            check(&format!("http://{REGIONAL}/bucket/key"), None),
+            Err(UpstreamRefusal::BadHost)
+        );
+    }
+
+    #[test]
+    fn the_upstream_uri_keeps_path_and_query_but_takes_the_forwarders_scheme() {
+        let uri: Uri = format!("http://{REGIONAL}/bucket/a%20key?partNumber=2&uploadId=x")
+            .parse()
+            .expect("a valid uri");
+        let pinned = upstream_uri(&uri, Scheme::HTTPS, REGIONAL).expect("a valid upstream uri");
+        assert_eq!(
+            pinned.to_string(),
+            format!("https://{REGIONAL}/bucket/a%20key?partNumber=2&uploadId=x")
+        );
+    }
 }

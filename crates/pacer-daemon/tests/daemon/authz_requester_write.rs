@@ -17,7 +17,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use pacer_cache::chunk::ChunkConfig;
 use pacer_cache::tier::ChunkTier;
-use pacer_daemon::authz::{Forwarder, RequesterFront};
+use pacer_daemon::authz::{Forwarder, RequesterFront, S3Domains};
 use pacer_daemon::listen::ListenLimits;
 use pacer_daemon::metrics::Metrics;
 use pacer_daemon::populate::{AwsChunkedDecoder, WriteTee};
@@ -245,13 +245,18 @@ async fn rig() -> Rig {
         STAGING_TTL,
         metrics.clone(),
     );
-    let forwarder = Arc::new(Forwarder::new());
+    let forwarder = Arc::new(Forwarder::plaintext_for_tests());
     let domains = || s3s::host::MultiDomain::new([upstream.to_string()]).expect("a valid domain");
     let mut b =
         s3s::service::S3ServiceBuilder::new(RequesterS3::new(proxy, Arc::clone(&forwarder)));
     b.set_host(domains());
-    let front = RequesterFront::new(b.build(), Arc::new(domains()), forwarder, metrics.clone())
-        .with_write_tee(tee);
+    let front = RequesterFront::new(
+        b.build(),
+        Arc::new(S3Domains::new([upstream.to_string()]).expect("a valid domain")),
+        forwarder,
+        metrics.clone(),
+    )
+    .with_write_tee(tee);
     let (daemon, daemon_shutdown) = serve(front, metrics.clone()).await;
     Rig {
         upstream,
@@ -432,4 +437,31 @@ async fn an_overwrite_is_served_as_the_new_version() {
         1,
         "the new version, from the cache"
     );
+}
+
+/// ADR-0050: a write whose request-target names another server than its signed `Host`
+/// never leaves the daemon, so whatever that server would have answered, nothing is
+/// teed or committed under the `Host`'s object.
+#[tokio::test]
+async fn a_write_aimed_past_its_signed_host_is_refused_and_tees_nothing() {
+    let rig = rig().await;
+    let (elsewhere, _elsewhere_shutdown, elsewhere_hits) =
+        super::authz_requester_get::spawn_fake_s3().await;
+    let mut client = TcpStream::connect(rig.daemon)
+        .await
+        .expect("connect to the daemon");
+    let head = format!(
+        "PUT http://{elsewhere}{PATH} HTTP/1.1\r\nHost: {up}\r\nAuthorization: {auth}\r\n\
+         Content-Length: {len}\r\nConnection: close\r\n\r\n",
+        up = rig.upstream,
+        auth = authorization("host;x-amz-date"),
+        len = OBJECT.len(),
+    );
+    client.write_all(head.as_bytes()).await.expect("write head");
+    client.write_all(OBJECT).await.expect("write body");
+    let (status, body) = read_response(&mut client).await;
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(elsewhere_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(rig.metrics.authz.upstream_refused.get(), 1);
+    assert_eq!(rig.windows("committed"), 0);
 }

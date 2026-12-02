@@ -22,7 +22,7 @@ use std::time::Duration;
 use aws_sdk_s3::primitives::ByteStream;
 use bytes::Bytes;
 use pacer_cache::chunk::ChunkConfig;
-use pacer_daemon::authz::{Forwarder, RequesterFront};
+use pacer_daemon::authz::{Forwarder, RequesterFront, S3Domains};
 use pacer_daemon::listen::ListenLimits;
 use pacer_daemon::proxy::{PacerProxy, RequesterS3};
 use pacer_daemon::shutdown::Shutdown;
@@ -184,14 +184,14 @@ async fn requester_node(
     let staging = Arc::new(StagingArea::new(STAGING_BYTES, STAGING_TTL));
     let (peer_addr, _) = serve_peer(&spec, &parts, proxy.filling(), Some(staging), true).await;
 
-    let forwarder = Arc::new(Forwarder::new());
+    let forwarder = Arc::new(Forwarder::plaintext_for_tests());
     let domains = || s3s::host::MultiDomain::new([upstream.to_string()]).expect("a valid domain");
     let mut b =
         s3s::service::S3ServiceBuilder::new(RequesterS3::new(proxy, Arc::clone(&forwarder)));
     b.set_host(domains());
     let front = RequesterFront::new(
         b.build(),
-        Arc::new(domains()),
+        Arc::new(S3Domains::new([upstream.to_string()]).expect("a valid domain")),
         forwarder,
         parts.metrics.clone(),
     );

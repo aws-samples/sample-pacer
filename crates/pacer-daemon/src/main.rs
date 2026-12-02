@@ -1212,12 +1212,10 @@ fn spawn_requester_listener(
     let mut b = S3ServiceBuilder::new(proxy::RequesterS3::new(proxy, Arc::clone(&forwarder)));
     b.set_host(build_domains()?);
     let inner = b.build();
-    let mut front = authz::RequesterFront::new(
-        inner,
-        Arc::new(build_domains()?),
-        forwarder,
-        metrics.clone(),
-    );
+    let front_domains = authz::S3Domains::new(&cfg.auth_s3_domains)
+        .map_err(|e| anyhow::anyhow!("requester-mode S3 domain list: {e}"))?;
+    let mut front =
+        authz::RequesterFront::new(inner, Arc::new(front_domains), forwarder, metrics.clone());
     if let Some(tee) = tee {
         front = front.with_write_tee(tee);
     }

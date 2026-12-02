@@ -44,14 +44,18 @@ auth:
       port: 9443
 ```
 
-`s3Domains` is required and deliberately not derived from the region: a domain list that is
-wrong does not fail — an unrecognised host is parsed as a bucket name, and the caller gets a
-404 from S3. The daemon logs the list it resolved at startup; check it.
+`s3Domains` is required and deliberately not derived from the region. It is also the complete
+list of hosts the daemon will forward to: a request whose host is not one of these domains or a
+bucket under one gets a `400` and is not forwarded, and so does a request whose request-target
+names a different host or port than its `Host` header
+([ADR-0050](../adr/0050-requester-mode-forwards-only-to-configured-s3-domains.md)). List every
+endpoint clients use through the proxy, VPC interface endpoints included. The daemon logs the
+list it resolved at startup; check it.
 
 `tls.secretName` starts a second listener that speaks TLS to the **daemon's own**
 certificate. It is the recommended shape (below). S3's own certificate is never presented or
 impersonated: the client's TLS session ends at the daemon, and the daemon opens its own TLS
-session to S3.
+session to S3. The daemon's hop to S3 is HTTPS whichever listener the request arrived on.
 
 The chart refuses to render, and the daemon refuses to start, when requester mode is combined
 with a non-empty `config.bucketMap`, an explicit `scatter.enabled: true`, or an empty
@@ -251,6 +255,7 @@ identity, and use `aws:SourceVpce` or `aws:SourceVpc` for the network perimeter.
 | `pacer_authz_probe_total{result}` | authorization requests, by `allow` / `deny` / `error` |
 | `pacer_authz_probe_seconds` | their latency — the added cost of every GET |
 | `pacer_authz_signed_range_bypass_total` | GETs forwarded uncached because the caller signed `range` |
+| `pacer_authz_upstream_refused_total` | requests refused with `400`, unforwarded: request-target and `Host` disagree, or the host is not in `s3Domains` |
 | `pacer_populate_windows_total{outcome}` | chunks populated without a read of their own — pushed to their home after a read, or teed from a write — by `committed` / `refused` / `failed` / `skipped` (no room; the write was not slowed) / `discarded` (the write failed or did not verify) |
 | `pacer_cache_bypass_total` | includes every requester-mode pass-through |
 

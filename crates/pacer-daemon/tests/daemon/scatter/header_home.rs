@@ -102,8 +102,8 @@ async fn a_scattered_header_lands_at_its_home_and_dies_with_the_object() {
 
     // The issue's check: a GET through the coordinator answers 404 — through
     // every node, in fact, since the header died at a home invalidation reaches.
-    for idx in 0..h.nodes.len() {
-        let err = h.nodes[idx]
+    for node in &h.nodes {
+        let err = node
             .client
             .get_object()
             .bucket(BUCKET)
@@ -115,7 +115,7 @@ async fn a_scattered_header_lands_at_its_home_and_dies_with_the_object() {
         assert!(
             err.is_no_such_key(),
             "GET through {} after a DELETE answered {err:?}, not 404",
-            h.nodes[idx].name
+            node.name
         );
     }
 }

@@ -96,10 +96,10 @@ impl CountMinSketch {
     /// the min across rows, the count-min guarantee (never underestimates).
     fn increment(&mut self, key: &str) -> u16 {
         let mut est = u16::MAX;
-        for r in 0..SKETCH_DEPTH {
+        for (r, row) in self.rows.iter_mut().enumerate() {
             let c = Self::col(r, key);
-            self.rows[r][c] = self.rows[r][c].saturating_add(1);
-            est = est.min(self.rows[r][c]);
+            row[c] = row[c].saturating_add(1);
+            est = est.min(row[c]);
         }
         est
     }

@@ -611,8 +611,8 @@ async fn write_invalidates_all_homes_and_admitters() {
         .unwrap();
 
     // Read via ALL three nodes: fresh bytes everywhere (no stale home/admitter).
-    for n in 0..h.nodes.len() {
-        let got = h.nodes[n]
+    for (n, node) in h.nodes.iter().enumerate() {
+        let got = node
             .client
             .get_object()
             .bucket(BUCKET)
